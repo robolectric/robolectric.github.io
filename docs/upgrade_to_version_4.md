@@ -1,4 +1,256 @@
 <!-- markdownlint-disable MD024 MD041 -->
+## Migrating to 4.19
+
+!!! note
+    This section describes Robolectric 4.19 as of `4.19-beta-1`. It may change before the final release.
+
+Most projects can upgrade by bumping the version. Read the sections below if your tests:
+
+- use the legacy SQLite mode (`@SQLiteMode(LEGACY)`);
+- use `RoboCursor`, `BaseCursor`, or `ShadowContentResolver.setCursor()`;
+- extend Robolectric's shadows or test runner infrastructure;
+- depend on framework timestamps, security providers, or configuration change callbacks.
+
+### Breaking Changes
+
+#### The legacy SQLite mode was removed
+
+The legacy SQLite mode, backed by sqlite4java, was deprecated in 4.14. It has now been removed, along with the
+sqlite4java dependency. Native SQLite, which has been the default for a long time, is the only implementation left.
+
+A test that still asks for the legacy mode, with `@SQLiteMode(SQLiteMode.Mode.LEGACY)` or the
+`robolectric.sqliteMode=LEGACY` system property, now fails with an explanatory message. Only the tests that request
+it fail. To migrate, remove the annotation or the system property.
+
+`ShadowSQLiteConnection.setUseInMemoryDatabase()` only worked in the legacy mode. It is now deprecated and always
+throws an `UnsupportedOperationException`: remove the call.
+
+#### Fake cursors and `ShadowContentResolver.setCursor()` were removed
+
+`org.robolectric.fakes.BaseCursor`, `org.robolectric.fakes.RoboCursor`, and both
+`ShadowContentResolver.setCursor()` overloads were removed.
+
+- Replace `RoboCursor` and `BaseCursor` with the framework's `MatrixCursor` (or `AbstractCursor` for a custom
+  cursor).
+- Replace `setCursor()` with a content provider installed under the authority your code queries. The new
+  `ContentProviderBuilder` builds one for you, without writing a `ContentProvider` subclass. It also records the
+  queries made to it, and can serve file contents for `openInputStream()`.
+
+/// tab | Before
+
+```java
+RoboCursor cursor = new RoboCursor();
+cursor.setColumnNames(Arrays.asList("_id", "name"));
+cursor.setResults(new Object[][] {{1, "Alice"}});
+shadowOf(contentResolver).setCursor(
+    Uri.parse("content://com.example.contacts/contacts"), cursor);
+```
+
+///
+
+/// tab | After
+
+```java
+MatrixCursor cursor = new MatrixCursor(new String[] {"_id", "name"});
+cursor.addRow(new Object[] {1, "Alice"});
+
+ContentProviderBuilder.FakeContentProvider provider =
+    ContentProviderBuilder.newBuilder()
+        .addCursor("contacts", cursor) // A UriMatcher pattern, e.g. "contacts/#"
+        .build();
+ContentProviderController.of(provider).create("com.example.contacts");
+
+// Optionally, inspect the queries made to the provider:
+// provider.getQueries() or provider.getLastQuery()
+```
+
+///
+
+Every query matching a path returns the same cursor, moved back before its first row. If the code under test closes
+the cursor and queries again, use `addCursor(String, Supplier<Cursor>)` to return a new cursor for each query.
+
+#### Changes for custom shadows and test infrastructure
+
+These changes only affect code that extends Robolectric's internals:
+
+- `ShadowContextImpl` now shadows `ContextImpl#bindServiceCommon()` instead of the public `bindService()`,
+  `bindIsolatedService()`, and `bindServiceAsUser()` overloads. Custom shadows that extend `ShadowContextImpl` and
+  override one of these overloads need to be updated. As a result, every `bindService()` overload, including the
+  ones taking an `Executor` or `Context.BindServiceFlags`, now binds through `ShadowApplication`'s stubbed
+  services, and the framework's own argument checks now run.
+- `RobolectricTestRunner.DeprecatedTestRunnerDefaultConfigProvider` was removed. `ConfigConfigurer` now takes all the
+  registered `GlobalConfigProvider`s and uses the one with the highest priority, falling back to an empty `Config`.
+  Overriding the deprecated `RobolectricTestRunner#buildGlobalConfig()` had no effect already, and still doesn't:
+  register a `GlobalConfigProvider` instead.
+- `ShadowCursorWindow` and the legacy SQLite shadows (`ShadowLegacyCursorWindow`, `ShadowLegacySQLiteConnection`,
+  `SQLiteShadowPicker`, and `SQLiteLibraryLoader`) were removed. `ShadowNativeCursorWindow` is now the only
+  `CursorWindow` shadow.
+- `ShadowPosix`'s `stat()`, `lstat()`, and `fstat()` methods are now instance methods, as they are in `Posix`.
+
+### Behavior Changes
+
+Robolectric 4.19 behaves more like a real device in several areas. Tests that relied on the previous behavior may
+need to be updated.
+
+#### Security providers
+
+- **Android Keystore**: `KeyStore.getInstance("AndroidKeyStore")` now works on SDK 31+. Robolectric provides a
+  software keystore that generates and imports AES, HMAC, RSA, and EC keys, and enforces the key parameters, user
+  authentication, and StrongBox availability. User authentication is driven by the existing lock screen, biometric,
+  and `BiometricPrompt` shadows. If your tests mocked `KeyStore`, `KeyGenerator`, or `Cipher` to work around this,
+  you can now remove these mocks. To keep the previous security providers, set the
+  `robolectric.enableAndroidKeyStore` system property to `false`.
+- **Bouncy Castle order**: Bouncy Castle is now installed right after Conscrypt, like on Android, instead of after
+  the JDK's providers. Algorithms that Conscrypt doesn't implement now come from Bouncy Castle rather than from the
+  JDK (for example, PBE ciphers accept salts longer than 8 bytes). With `@ConscryptMode(OFF)`, Bouncy Castle stays
+  after the JDK's providers. The provider order no longer depends on the previous test.
+- **BKS key stores**: Bouncy Castle can now read version 1 BKS key stores, as on Android. Robolectric sets the
+  `org.bouncycastle.bks.enable_v1` system property to `true`, unless you already set it.
+
+#### Activities, windows, and displays
+
+- A global configuration change (for example, `setQualifiers()`) is now only reported to the activities whose
+  configuration actually changes. Activities on another display, or ones that already received the change, are no
+  longer notified.
+- Changing a non-default display now updates the configuration of the activities and window contexts on it.
+  Activities that don't handle the change are recreated. Removing a display moves its activities to the default
+  display.
+- `ActivityController.destroy()` now removes all the windows of the activity, not only its decor view. Dialogs and
+  popups left showing are no longer attached after their activity is destroyed.
+
+#### Settings, services, and system state
+
+- `Settings.Secure.getString(contentResolver, ANDROID_ID)` now returns a fixed, 16-character hexadecimal value
+  instead of `null`. To restore the previous behavior, call
+  `Settings.Secure.putString(contentResolver, Settings.Secure.ANDROID_ID, null)`.
+- Alarms scheduled with `AlarmManager` and jobs scheduled with `JobScheduler` are now shared across all contexts (and
+  across `JobScheduler.forNamespace()` calls for the same namespace), like the system services on a device. An
+  alarm set through an activity can now be seen and cancelled through the application's `AlarmManager`.
+- Updating a `PendingIntent` with `FLAG_UPDATE_CURRENT` now replaces the extras of the saved `Intent`.
+- `ResultReceiver.send()` on a copy read back from a `Parcel` now delivers the result to the original receiver.
+- `PackageManager.getProperty()` now reads `<property>` elements from the manifest on SDK 31+, instead of always
+  throwing a `NameNotFoundException`. You can also add properties with `ShadowPackageManager.addProperty()`.
+- `ShadowConnectivityManager.getNetworkCallbacks()` now returns a read-only view. Register and unregister callbacks
+  through `ConnectivityManager` instead of modifying the returned set.
+- `ShadowDropBoxManager` now gives entries added in the same millisecond distinct timestamps, instead of throwing.
+
+#### Clock
+
+- `SystemClock.setCurrentTimeMillis()` never set the wall clock that app code reads. In paused looper mode, it
+  advanced the uptime instead. Use `ShadowSystemClock.advanceBy()` to advance the clock in tests.
+
+### Prepare for the Next Release: Real Wall Clock
+
+Framework code currently reads the virtual uptime from `System.currentTimeMillis()`, a time shortly after 1970,
+while app and test code read the real time. As a result, `DateUtils.isToday(System.currentTimeMillis())` returns
+`false`, and notification post times and other framework timestamps are close to 1970.
+
+Setting the `robolectric.useRealWallClock` system property to `true` makes framework code read the real wall clock.
+**This will be the default in the next release.** We recommend turning it on now and fixing the tests that depend on
+the old behavior:
+
+/// tab | Groovy
+
+```groovy
+android {
+  testOptions {
+    unitTests.all {
+      systemProperty 'robolectric.useRealWallClock', 'true'
+    }
+  }
+}
+```
+
+///
+
+/// tab | Kotlin
+
+```kotlin
+android {
+  testOptions {
+    unitTests.all {
+      it.systemProperty("robolectric.useRealWallClock", "true")
+    }
+  }
+}
+```
+
+///
+
+With this property set, `SystemClock.setCurrentTimeMillis()` throws an `UnsupportedOperationException`. Use
+`ShadowSystemClock.advanceBy()` instead.
+
+### New: Running Tests with JUnit Jupiter (Experimental)
+
+The new `org.robolectric:junit-platform` artifact runs JUnit Jupiter (JUnit 5 and 6) test classes in Robolectric. It
+requires Java 17. Annotate your test class with `@ExtendWith(RobolectricExtension.class)`:
+
+/// tab | Java
+
+```java
+@ExtendWith(RobolectricExtension.class)
+@Config(sdk = {34, 36})
+class MyTest {
+  private final Context context = ApplicationProvider.getApplicationContext();
+
+  @Test
+  void works() {
+    // ...
+  }
+}
+```
+
+///
+
+/// tab | Kotlin
+
+```kotlin
+@ExtendWith(RobolectricExtension::class)
+@Config(sdk = [34, 36])
+class MyTest {
+  private val context: Context = ApplicationProvider.getApplicationContext()
+
+  @Test
+  fun works() {
+    // ...
+  }
+}
+```
+
+///
+
+JUnit 4 tests keep running on JUnit Vintage, and share their sandboxes with the Jupiter tests. You can migrate one
+test class at a time. Keep in mind that:
+
+- JUnit Jupiter doesn't run JUnit 4 rules. A Jupiter test whose class has `@Rule` or `@ClassRule` members fails, so
+  keep such classes on JUnit 4 until you replace their rules.
+- `@Config` on `@Nested` classes isn't supported yet.
+- This module is experimental: its API and behavior may change in future releases.
+
+### Deprecations
+
+| Deprecated symbol                                 | Replacement                                         |
+|---------------------------------------------------|-----------------------------------------------------|
+| `Asset#EXCLUDED_ASSET`                            | `Asset#excludedAsset()`                             |
+| `ShadowLooper#shadowMainLooper()`                 | `shadowOf(Looper.getMainLooper())`                  |
+| `ShadowSQLiteConnection#setUseInMemoryDatabase()` | N/A (only worked in the removed legacy SQLite mode) |
+| `ShadowSystem#currentTimeMillis()`                | `System.currentTimeMillis()`                        |
+
+### Removals
+
+| Removed symbol                                                    | Replacement                                                   |
+|-------------------------------------------------------------------|---------------------------------------------------------------|
+| `BaseCursor`                                                      | `MatrixCursor` or `AbstractCursor`                            |
+| `RoboCursor`                                                      | `MatrixCursor`                                                |
+| `RobolectricTestRunner.DeprecatedTestRunnerDefaultConfigProvider` | A `GlobalConfigProvider`                                      |
+| `ShadowContentResolver#setCursor(BaseCursor)`                     | `ContentProviderBuilder` and `ContentProviderController`      |
+| `ShadowContentResolver#setCursor(Uri, BaseCursor)`                | `ContentProviderBuilder` and `ContentProviderController`      |
+| `ShadowCursorWindow`                                              | N/A (`ShadowNativeCursorWindow` is the `CursorWindow` shadow) |
+| `ShadowLegacyCursorWindow`                                        | N/A (native SQLite is always used)                            |
+| `ShadowLegacySQLiteConnection`                                    | N/A (native SQLite is always used)                            |
+| `SQLiteLibraryLoader`                                             | N/A (native SQLite is always used)                            |
+| `SQLiteShadowPicker`                                              | N/A (native SQLite is always used)                            |
+
 ## Migrating to 4.18
 
 ### Breaking Changes
