@@ -27,5 +27,5 @@ regex==2026.12.10
 requests==2.34.2
 six==1.17.0
 termcolor==3.4.0
-urllib3==2.8.0
+urllib3==2.8.1
 watchdog==7.1.1
